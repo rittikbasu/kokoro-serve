@@ -1,6 +1,10 @@
 import io
 import tempfile
 from typing import Iterator, List
+import json
+import uuid
+import time
+import os
 
 import numpy as np
 import soundfile as sf
@@ -8,7 +12,20 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
+import warnings
 from kokoro import KPipeline
+
+# Suppress noisy Torch warnings originating from dependencies
+warnings.filterwarnings(
+    "ignore",
+    category=UserWarning,
+    module=r"torch\.nn\.modules\.rnn",
+)
+warnings.filterwarnings(
+    "ignore",
+    category=FutureWarning,
+    module=r"torch\.nn\.utils\.weight_norm",
+)
 
 
 pipeline = KPipeline(lang_code="a")
@@ -25,6 +42,7 @@ class TTSRequest(BaseModel):
     text: str
     voice: str = "af_heart"
     stream: bool = False
+    timestamps: bool = False
 
 
 app = FastAPI(title="Kokoro TTS Server", version="0.1.0")
@@ -54,6 +72,55 @@ def _multipart_chunk(headers: str, payload: bytes) -> bytes:
     return headers.encode("utf-8") + payload + b"\r\n"
 
 
+def _extract_audio_np(audio_arr) -> np.ndarray:
+    if audio_arr is None:
+        return None
+    if hasattr(audio_arr, "cpu"):
+        return audio_arr.cpu().numpy()
+    return audio_arr
+
+
+def iterate_kokoro_outputs(text: str, voice: str):
+    """
+    Iterate over Kokoro pipeline outputs, supporting both legacy tuple form
+    (idx, text, audio) and newer object form with attributes (audio, tokens,...).
+    Yields dicts with: audio_np, tokens (list of {text, whitespace, start, end}),
+    samples, duration_seconds.
+    """
+    for item in pipeline(text, voice=voice):
+        # Newer object form
+        if hasattr(item, "audio"):
+            audio_np = _extract_audio_np(getattr(item, "audio", None))
+            tokens_out = []
+            for t in getattr(item, "tokens", []) or []:
+                tokens_out.append(
+                    {
+                        "text": getattr(t, "text", ""),
+                        "whitespace": getattr(t, "whitespace", ""),
+                        "start": getattr(t, "start_ts", None),
+                        "end": getattr(t, "end_ts", None),
+                    }
+                )
+        else:
+            # Legacy tuple form: (_, _, audio)
+            try:
+                _, _, audio = item
+            except Exception:
+                audio = None
+            audio_np = _extract_audio_np(audio)
+            tokens_out = []
+
+        if audio_np is None:
+            continue
+        samples = len(audio_np)
+        yield {
+            "audio_np": audio_np,
+            "tokens": tokens_out,
+            "samples": samples,
+            "duration_seconds": samples / 24000.0,
+        }
+
+
 @app.get("/v1/voices")
 def voices_v1() -> JSONResponse:
     return JSONResponse({"voices": SUPPORTED_VOICES})
@@ -70,12 +137,43 @@ def tts_v1(req: TTSRequest):
         raise HTTPException(status_code=400, detail=f"unsupported voice: {req.voice}")
 
     if req.stream:
-        boundary = "kokoro_boundary"
+        request_id = str(uuid.uuid4())
+        boundary = f"kokoro_{request_id}"
 
         def event_stream() -> Iterator[bytes]:
             index = 0
-            for _, _, audio in pipeline(text, voice=req.voice):
-                wav_bytes = _numpy_to_wav_bytes(audio, 24000)
+            # Optional JSON prelude
+            prelude = {
+                "request_id": request_id,
+                "voice": req.voice,
+                "sample_rate": 24000,
+            }
+            prelude_bytes = json.dumps(prelude).encode("utf-8")
+            prelude_headers = (
+                f"--{boundary}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(prelude_bytes)}\r\n\r\n"
+            )
+            yield _multipart_chunk(prelude_headers, prelude_bytes)
+
+            for result in iterate_kokoro_outputs(text, req.voice):
+                if req.timestamps:
+                    meta = {
+                        "index": index,
+                        "tokens": result["tokens"],
+                        "samples": result["samples"],
+                        "duration_seconds": result["duration_seconds"],
+                    }
+                    meta_bytes = json.dumps(meta).encode("utf-8")
+                    meta_headers = (
+                        f"--{boundary}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"X-Index: {index}\r\n"
+                        f"Content-Length: {len(meta_bytes)}\r\n\r\n"
+                    )
+                    yield _multipart_chunk(meta_headers, meta_bytes)
+
+                wav_bytes = _numpy_to_wav_bytes(result["audio_np"], 24000)
                 headers = (
                     f"--{boundary}\r\n"
                     f"Content-Type: audio/wav\r\n"
@@ -94,9 +192,72 @@ def tts_v1(req: TTSRequest):
     with sf.SoundFile(
         tmp.name, mode="w", samplerate=24000, channels=1, format="WAV", subtype="PCM_16"
     ) as out_file:
-        for _, _, audio in pipeline(text, voice=req.voice):
-            out_file.write(audio)
-    return FileResponse(tmp.name, media_type="audio/wav", filename="speech.wav")
+        total_samples = 0
+        all_tokens = []
+        offset_seconds = 0.0
+        for result in iterate_kokoro_outputs(text, req.voice):
+            out_file.write(result["audio_np"])
+            if req.timestamps and result["tokens"]:
+                for t in result["tokens"]:
+                    # adjust timings to global timeline
+                    start = (
+                        t["start"] + offset_seconds if t["start"] is not None else None
+                    )
+                    end = t["end"] + offset_seconds if t["end"] is not None else None
+                    all_tokens.append(
+                        {
+                            "text": t["text"],
+                            "whitespace": t["whitespace"],
+                            "start": start,
+                            "end": end,
+                        }
+                    )
+            total_samples += result["samples"]
+            offset_seconds = total_samples / 24000.0
+
+    if not req.timestamps:
+        filename = f"{req.voice}_{int(time.time())}.wav"
+        return FileResponse(tmp.name, media_type="audio/wav", filename=filename)
+
+    # Non-streaming with timestamps: return multipart with JSON metadata then WAV
+    request_id = str(uuid.uuid4())
+    boundary = f"kokoro_{request_id}"
+    file_size = os.path.getsize(tmp.name)
+
+    def nonstream_multipart() -> Iterator[bytes]:
+        combined = {
+            "request_id": request_id,
+            "voice": req.voice,
+            "sample_rate": 24000,
+            "text_chars": len(text),
+            "samples": total_samples,
+            "duration_seconds": total_samples / 24000.0,
+            "tokens": all_tokens,
+        }
+        combined_bytes = json.dumps(combined).encode("utf-8")
+        yield _multipart_chunk(
+            f"--{boundary}\r\nContent-Type: application/json\r\nContent-Length: {len(combined_bytes)}\r\n\r\n",
+            combined_bytes,
+        )
+
+        filename = f"{req.voice}_{int(time.time())}.wav"
+        yield (
+            f'--{boundary}\r\nContent-Type: audio/wav\r\nContent-Disposition: attachment; filename="{filename}"\r\nContent-Length: {file_size}\r\n\r\n'.encode(
+                "utf-8"
+            )
+        )
+        with open(tmp.name, "rb") as f:
+            while True:
+                chunk = f.read(64 * 1024)
+                if not chunk:
+                    break
+                yield chunk
+        yield b"\r\n"
+        yield f"--{boundary}--\r\n".encode("utf-8")
+
+    return StreamingResponse(
+        nonstream_multipart(), media_type=f"multipart/mixed; boundary={boundary}"
+    )
 
 
 @app.get("/")
