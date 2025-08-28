@@ -5,6 +5,7 @@ import json
 import uuid
 import time
 import os
+import sys
 
 import numpy as np
 import soundfile as sf
@@ -14,6 +15,15 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
 import warnings
 from kokoro import KPipeline
+
+try:
+    from kokoro import KModel
+except Exception:
+    KModel = None
+try:
+    import torch
+except Exception:
+    torch = None
 
 # Suppress noisy Torch warnings originating from dependencies
 warnings.filterwarnings(
@@ -28,7 +38,58 @@ warnings.filterwarnings(
 )
 
 
-pipeline = KPipeline(lang_code="a")
+def _select_device() -> str:
+    target = os.getenv("KOKORO_DEVICE", "").strip().lower()
+    if torch is None:
+        return "cpu"
+    cuda_ok = getattr(torch, "cuda", None) and torch.cuda.is_available()
+    mps_ok = (
+        hasattr(torch, "backends")
+        and getattr(torch.backends, "mps", None)
+        and torch.backends.mps.is_available()
+    )
+    if target == "cuda" and cuda_ok:
+        return "cuda"
+    if target == "mps" and mps_ok:
+        return "mps"
+    if target == "cpu":
+        return "cpu"
+    # Auto-detect sensible default
+    if sys.platform == "darwin" and mps_ok:
+        return "mps"
+    if cuda_ok:
+        return "cuda"
+    return "cpu"
+
+
+CURRENT_DEVICE = "cpu"
+
+
+def _init_pipeline() -> KPipeline:
+    device = _select_device()
+    global CURRENT_DEVICE
+    CURRENT_DEVICE = device
+    # Optionally cap CPU threads if requested
+    if device == "cpu" and torch is not None:
+        cpu_threads = os.getenv("CPU_THREADS")
+        if cpu_threads:
+            try:
+                torch.set_num_threads(int(cpu_threads))
+            except Exception:
+                pass
+    # Build model on device if possible
+    if KModel is not None and device in ("cuda", "mps"):
+        try:
+            model = KModel().to(device)  # type: ignore
+            model = model.eval()  # type: ignore
+            return KPipeline(lang_code="a", model=model)
+        except Exception:
+            # Fall back to default CPU pipeline
+            return KPipeline(lang_code="a")
+    return KPipeline(lang_code="a")
+
+
+pipeline = _init_pipeline()
 
 SUPPORTED_VOICES: List[str] = [
     "af_heart",
@@ -58,7 +119,19 @@ app.add_middleware(
 
 @app.get("/health")
 def health() -> JSONResponse:
-    return JSONResponse({"status": "ok"})
+    return JSONResponse({"status": "ok", "device": CURRENT_DEVICE})
+
+
+def _warmup_once() -> None:
+    try:
+        # Run a tiny pass to load weights/JIT paths. Avoid producing large audio.
+        for _ in pipeline("Warmup.", voice="af_heart"):
+            break
+    except Exception:
+        pass
+
+
+_warmup_once()
 
 
 def _numpy_to_wav_bytes(audio_np: np.ndarray, sample_rate: int = 24000) -> bytes:
@@ -82,7 +155,7 @@ def _extract_audio_np(audio_arr) -> np.ndarray:
 
 def iterate_kokoro_outputs(text: str, voice: str):
     """
-    # This function yields dicts with audio_np, tokens (list of {text, whitespace, start, end}), samples, and duration_seconds from the Kokoro pipeline outputs.
+    This function yields dicts with audio_np, tokens (list of {text, whitespace, start, end}), samples, and duration_seconds from the Kokoro pipeline outputs.
     """
     for item in pipeline(text, voice=voice):
         audio_np = _extract_audio_np(getattr(item, "audio", None))
