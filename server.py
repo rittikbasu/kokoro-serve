@@ -6,10 +6,11 @@ import uuid
 import time
 import os
 import sys
+import threading
 
 import numpy as np
 import soundfile as sf
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel
@@ -153,32 +154,37 @@ def _extract_audio_np(audio_arr) -> np.ndarray:
     return audio_arr
 
 
+PIPELINE_LOCK = threading.Lock()
+
+
 def iterate_kokoro_outputs(text: str, voice: str):
     """
     This function yields dicts with audio_np, tokens (list of {text, whitespace, start, end}), samples, and duration_seconds from the Kokoro pipeline outputs.
     """
-    for item in pipeline(text, voice=voice):
-        audio_np = _extract_audio_np(getattr(item, "audio", None))
-        tokens_out = []
-        for t in getattr(item, "tokens", []) or []:
-            tokens_out.append(
-                {
-                    "text": getattr(t, "text", ""),
-                    "whitespace": getattr(t, "whitespace", ""),
-                    "start": getattr(t, "start_ts", None),
-                    "end": getattr(t, "end_ts", None),
-                }
-            )
+    # Serialize synthesis to avoid thread-safety issues in the shared pipeline
+    with PIPELINE_LOCK:
+        for item in pipeline(text, voice=voice):
+            audio_np = _extract_audio_np(getattr(item, "audio", None))
+            tokens_out = []
+            for t in getattr(item, "tokens", []) or []:
+                tokens_out.append(
+                    {
+                        "text": getattr(t, "text", ""),
+                        "whitespace": getattr(t, "whitespace", ""),
+                        "start": getattr(t, "start_ts", None),
+                        "end": getattr(t, "end_ts", None),
+                    }
+                )
 
-        if audio_np is None:
-            continue
-        samples = len(audio_np)
-        yield {
-            "audio_np": audio_np,
-            "tokens": tokens_out,
-            "samples": samples,
-            "duration_seconds": samples / 24000.0,
-        }
+            if audio_np is None:
+                continue
+            samples = len(audio_np)
+            yield {
+                "audio_np": audio_np,
+                "tokens": tokens_out,
+                "samples": samples,
+                "duration_seconds": samples / 24000.0,
+            }
 
 
 @app.get("/v1/voices")
@@ -187,7 +193,7 @@ def voices_v1() -> JSONResponse:
 
 
 @app.post("/v1/tts")
-def tts_v1(req: TTSRequest):
+def tts_v1(req: TTSRequest, background_tasks: BackgroundTasks):
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
@@ -215,34 +221,44 @@ def tts_v1(req: TTSRequest):
                 f"Content-Length: {len(prelude_bytes)}\r\n\r\n"
             )
             yield _multipart_chunk(prelude_headers, prelude_bytes)
+            try:
+                for result in iterate_kokoro_outputs(text, req.voice):
+                    if req.timestamps:
+                        meta = {
+                            "index": index,
+                            "tokens": result["tokens"],
+                            "samples": result["samples"],
+                            "duration_seconds": result["duration_seconds"],
+                        }
+                        meta_bytes = json.dumps(meta).encode("utf-8")
+                        meta_headers = (
+                            f"--{boundary}\r\n"
+                            f"Content-Type: application/json\r\n"
+                            f"X-Index: {index}\r\n"
+                            f"Content-Length: {len(meta_bytes)}\r\n\r\n"
+                        )
+                        yield _multipart_chunk(meta_headers, meta_bytes)
 
-            for result in iterate_kokoro_outputs(text, req.voice):
-                if req.timestamps:
-                    meta = {
-                        "index": index,
-                        "tokens": result["tokens"],
-                        "samples": result["samples"],
-                        "duration_seconds": result["duration_seconds"],
-                    }
-                    meta_bytes = json.dumps(meta).encode("utf-8")
-                    meta_headers = (
+                    wav_bytes = _numpy_to_wav_bytes(result["audio_np"], 24000)
+                    headers = (
                         f"--{boundary}\r\n"
-                        f"Content-Type: application/json\r\n"
+                        f"Content-Type: audio/wav\r\n"
                         f"X-Index: {index}\r\n"
-                        f"Content-Length: {len(meta_bytes)}\r\n\r\n"
+                        f"Content-Length: {len(wav_bytes)}\r\n\r\n"
                     )
-                    yield _multipart_chunk(meta_headers, meta_bytes)
-
-                wav_bytes = _numpy_to_wav_bytes(result["audio_np"], 24000)
-                headers = (
+                    yield _multipart_chunk(headers, wav_bytes)
+                    index += 1
+            except Exception as e:
+                err = {"error": "synthesis_failed", "message": str(e)}
+                err_bytes = json.dumps(err).encode("utf-8")
+                err_headers = (
                     f"--{boundary}\r\n"
-                    f"Content-Type: audio/wav\r\n"
-                    f"X-Index: {index}\r\n"
-                    f"Content-Length: {len(wav_bytes)}\r\n\r\n"
+                    f"Content-Type: application/json\r\n"
+                    f"Content-Length: {len(err_bytes)}\r\n\r\n"
                 )
-                yield _multipart_chunk(headers, wav_bytes)
-                index += 1
-            yield f"--{boundary}--\r\n".encode("utf-8")
+                yield _multipart_chunk(err_headers, err_bytes)
+            finally:
+                yield f"--{boundary}--\r\n".encode("utf-8")
 
         return StreamingResponse(
             event_stream(), media_type=f"multipart/mixed; boundary={boundary}"
@@ -277,7 +293,14 @@ def tts_v1(req: TTSRequest):
 
     if not req.timestamps:
         filename = f"{req.voice}_{int(time.time())}.wav"
-        return FileResponse(tmp.name, media_type="audio/wav", filename=filename)
+        # Schedule temp file cleanup after response is sent
+        background_tasks.add_task(os.remove, tmp.name)
+        return FileResponse(
+            tmp.name,
+            media_type="audio/wav",
+            filename=filename,
+            background=background_tasks,
+        )
 
     # Non-streaming with timestamps: return multipart with JSON metadata then WAV
     request_id = str(uuid.uuid4())
@@ -315,8 +338,12 @@ def tts_v1(req: TTSRequest):
         yield b"\r\n"
         yield f"--{boundary}--\r\n".encode("utf-8")
 
+    # Cleanup temp file after streaming completes
+    background_tasks.add_task(os.remove, tmp.name)
     return StreamingResponse(
-        nonstream_multipart(), media_type=f"multipart/mixed; boundary={boundary}"
+        nonstream_multipart(),
+        media_type=f"multipart/mixed; boundary={boundary}",
+        background=background_tasks,
     )
 
 
