@@ -82,33 +82,20 @@ def _extract_audio_np(audio_arr) -> np.ndarray:
 
 def iterate_kokoro_outputs(text: str, voice: str):
     """
-    Iterate over Kokoro pipeline outputs, supporting both legacy tuple form
-    (idx, text, audio) and newer object form with attributes (audio, tokens,...).
-    Yields dicts with: audio_np, tokens (list of {text, whitespace, start, end}),
-    samples, duration_seconds.
+    # This function yields dicts with audio_np, tokens (list of {text, whitespace, start, end}), samples, and duration_seconds from the Kokoro pipeline outputs.
     """
     for item in pipeline(text, voice=voice):
-        # Newer object form
-        if hasattr(item, "audio"):
-            audio_np = _extract_audio_np(getattr(item, "audio", None))
-            tokens_out = []
-            for t in getattr(item, "tokens", []) or []:
-                tokens_out.append(
-                    {
-                        "text": getattr(t, "text", ""),
-                        "whitespace": getattr(t, "whitespace", ""),
-                        "start": getattr(t, "start_ts", None),
-                        "end": getattr(t, "end_ts", None),
-                    }
-                )
-        else:
-            # Legacy tuple form: (_, _, audio)
-            try:
-                _, _, audio = item
-            except Exception:
-                audio = None
-            audio_np = _extract_audio_np(audio)
-            tokens_out = []
+        audio_np = _extract_audio_np(getattr(item, "audio", None))
+        tokens_out = []
+        for t in getattr(item, "tokens", []) or []:
+            tokens_out.append(
+                {
+                    "text": getattr(t, "text", ""),
+                    "whitespace": getattr(t, "whitespace", ""),
+                    "start": getattr(t, "start_ts", None),
+                    "end": getattr(t, "end_ts", None),
+                }
+            )
 
         if audio_np is None:
             continue
