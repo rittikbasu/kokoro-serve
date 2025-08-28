@@ -3,4 +3,5 @@ soundfile
 numpy
 fastapi
 uvicorn
+requests
 
