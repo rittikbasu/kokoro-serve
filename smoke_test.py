@@ -78,8 +78,10 @@ def expect_wav_part(parts, idx):
 
 def test_health():
     r = requests.get(f"{BASE}/health")
-    assert r.status_code == 200 and r.json().get("status") == "ok"
-    print("health: OK")
+    js = r.json()
+    assert r.status_code == 200 and js.get("status") == "ok"
+    device = js.get("device", "unknown")
+    print("health: OK", f"device={device}")
 
 
 def test_voices():
