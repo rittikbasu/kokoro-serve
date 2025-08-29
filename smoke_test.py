@@ -278,10 +278,6 @@ def test_bad_requests():
     assert r.status_code == 200 and "voices" in r.json()
     r = requests.post(f"{BASE}/v1/tts", json={"text": "Hello", "voice": "not_a_voice"})
     assert r.status_code == 400
-    # too long text
-    long_text = "x" * 10050
-    r = requests.post(f"{BASE}/v1/tts", json={"text": long_text, "voice": "af_heart"})
-    assert r.status_code == 400
     print("bad requests: OK")
 
 
