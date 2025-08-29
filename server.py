@@ -1,12 +1,13 @@
 import io
 import tempfile
-from typing import Iterator, List
+from typing import Iterator, List, Optional
 import json
 import uuid
 import time
 import os
 import sys
 import threading
+import gc
 
 import numpy as np
 import soundfile as sf
@@ -90,7 +91,14 @@ def _init_pipeline() -> KPipeline:
     return KPipeline(lang_code="a")
 
 
-pipeline = _init_pipeline()
+# Lazy-initialized pipeline and idle-unload management
+pipeline: Optional[KPipeline] = None
+LOAD_LOCK = threading.Lock()
+PIPELINE_LOCK = threading.Lock()
+ACTIVE_SYNTHS = 0
+LAST_USED_TS = 0.0
+UNLOAD_TIMER: Optional[threading.Timer] = None
+IDLE_UNLOAD_SECONDS = int(os.getenv("IDLE_UNLOAD_SECONDS", "300") or "0")
 
 SUPPORTED_VOICES: List[str] = [
     "af_heart",
@@ -118,21 +126,84 @@ app.add_middleware(
 )
 
 
+def _schedule_unload() -> None:
+    global UNLOAD_TIMER
+    if IDLE_UNLOAD_SECONDS <= 0:
+        return
+    if UNLOAD_TIMER is not None:
+        try:
+            UNLOAD_TIMER.cancel()
+        except Exception:
+            pass
+    UNLOAD_TIMER = threading.Timer(IDLE_UNLOAD_SECONDS, _unload_if_idle)
+    UNLOAD_TIMER.daemon = True
+    UNLOAD_TIMER.start()
+
+
+def _unload_if_idle() -> None:
+    global pipeline, LAST_USED_TS, ACTIVE_SYNTHS
+    if IDLE_UNLOAD_SECONDS <= 0:
+        return
+    now = time.time()
+    with LOAD_LOCK:
+        if (
+            ACTIVE_SYNTHS == 0
+            and pipeline is not None
+            and (now - LAST_USED_TS) >= IDLE_UNLOAD_SECONDS
+        ):
+            try:
+                pipeline = None
+                if torch is not None:
+                    try:
+                        if hasattr(torch, "cuda") and torch.cuda.is_available():
+                            torch.cuda.empty_cache()  # type: ignore
+                    except Exception:
+                        pass
+                gc.collect()
+            finally:
+                _schedule_unload()
+
+
+def _get_pipeline() -> KPipeline:
+    global pipeline, LAST_USED_TS
+    with LOAD_LOCK:
+        if pipeline is None:
+            pipeline = _init_pipeline()
+        LAST_USED_TS = time.time()
+        _schedule_unload()
+        return pipeline
+
+
+def _start_synth() -> None:
+    global ACTIVE_SYNTHS, LAST_USED_TS
+    with LOAD_LOCK:
+        ACTIVE_SYNTHS += 1
+        LAST_USED_TS = time.time()
+        _schedule_unload()
+
+
+def _end_synth() -> None:
+    global ACTIVE_SYNTHS, LAST_USED_TS
+    with LOAD_LOCK:
+        ACTIVE_SYNTHS = max(0, ACTIVE_SYNTHS - 1)
+        LAST_USED_TS = time.time()
+        _schedule_unload()
+
+
 @app.get("/health")
 def health() -> JSONResponse:
-    return JSONResponse({"status": "ok", "device": CURRENT_DEVICE})
-
-
-def _warmup_once() -> None:
-    try:
-        # Run a tiny pass to load weights/JIT paths. Avoid producing large audio.
-        for _ in pipeline("Warmup.", voice="af_heart"):
-            break
-    except Exception:
-        pass
-
-
-_warmup_once()
+    loaded = pipeline is not None
+    last_used_ago = (time.time() - LAST_USED_TS) if LAST_USED_TS else None
+    return JSONResponse(
+        {
+            "status": "ok",
+            "device": CURRENT_DEVICE,
+            "loaded": loaded,
+            "idle_unload_seconds": IDLE_UNLOAD_SECONDS,
+            "last_used_seconds_ago": last_used_ago,
+            "active_synths": ACTIVE_SYNTHS,
+        }
+    )
 
 
 def _numpy_to_wav_bytes(audio_np: np.ndarray, sample_rate: int = 24000) -> bytes:
@@ -161,9 +232,10 @@ def iterate_kokoro_outputs(text: str, voice: str):
     """
     This function yields dicts with audio_np, tokens (list of {text, whitespace, start, end}), samples, and duration_seconds from the Kokoro pipeline outputs.
     """
+    engine = _get_pipeline()
     # Serialize synthesis to avoid thread-safety issues in the shared pipeline
     with PIPELINE_LOCK:
-        for item in pipeline(text, voice=voice):
+        for item in engine(text, voice=voice):
             audio_np = _extract_audio_np(getattr(item, "audio", None))
             tokens_out = []
             for t in getattr(item, "tokens", []) or []:
@@ -197,8 +269,6 @@ def tts_v1(req: TTSRequest, background_tasks: BackgroundTasks):
     text = (req.text or "").strip()
     if not text:
         raise HTTPException(status_code=400, detail="text is required")
-    if len(text) > 10000:
-        raise HTTPException(status_code=400, detail="text too long (max 10000 chars)")
     if req.voice not in SUPPORTED_VOICES:
         raise HTTPException(status_code=400, detail=f"unsupported voice: {req.voice}")
 
@@ -208,7 +278,6 @@ def tts_v1(req: TTSRequest, background_tasks: BackgroundTasks):
 
         def event_stream() -> Iterator[bytes]:
             index = 0
-            # Optional JSON prelude
             prelude = {
                 "request_id": request_id,
                 "voice": req.voice,
@@ -221,6 +290,7 @@ def tts_v1(req: TTSRequest, background_tasks: BackgroundTasks):
                 f"Content-Length: {len(prelude_bytes)}\r\n\r\n"
             )
             yield _multipart_chunk(prelude_headers, prelude_bytes)
+            _start_synth()
             try:
                 for result in iterate_kokoro_outputs(text, req.voice):
                     if req.timestamps:
@@ -258,6 +328,7 @@ def tts_v1(req: TTSRequest, background_tasks: BackgroundTasks):
                 )
                 yield _multipart_chunk(err_headers, err_bytes)
             finally:
+                _end_synth()
                 yield f"--{boundary}--\r\n".encode("utf-8")
 
         return StreamingResponse(
@@ -265,35 +336,47 @@ def tts_v1(req: TTSRequest, background_tasks: BackgroundTasks):
         )
 
     tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
-    with sf.SoundFile(
-        tmp.name, mode="w", samplerate=24000, channels=1, format="WAV", subtype="PCM_16"
-    ) as out_file:
-        total_samples = 0
-        all_tokens = []
-        offset_seconds = 0.0
-        for result in iterate_kokoro_outputs(text, req.voice):
-            out_file.write(result["audio_np"])
-            if req.timestamps and result["tokens"]:
-                for t in result["tokens"]:
-                    # adjust timings to global timeline
-                    start = (
-                        t["start"] + offset_seconds if t["start"] is not None else None
-                    )
-                    end = t["end"] + offset_seconds if t["end"] is not None else None
-                    all_tokens.append(
-                        {
-                            "text": t["text"],
-                            "whitespace": t["whitespace"],
-                            "start": start,
-                            "end": end,
-                        }
-                    )
-            total_samples += result["samples"]
-            offset_seconds = total_samples / 24000.0
+    _start_synth()
+    try:
+        with sf.SoundFile(
+            tmp.name,
+            mode="w",
+            samplerate=24000,
+            channels=1,
+            format="WAV",
+            subtype="PCM_16",
+        ) as out_file:
+            total_samples = 0
+            all_tokens = []
+            offset_seconds = 0.0
+            for result in iterate_kokoro_outputs(text, req.voice):
+                out_file.write(result["audio_np"])
+                if req.timestamps and result["tokens"]:
+                    for t in result["tokens"]:
+                        # adjust timings to global timeline
+                        start = (
+                            t["start"] + offset_seconds
+                            if t["start"] is not None
+                            else None
+                        )
+                        end = (
+                            t["end"] + offset_seconds if t["end"] is not None else None
+                        )
+                        all_tokens.append(
+                            {
+                                "text": t["text"],
+                                "whitespace": t["whitespace"],
+                                "start": start,
+                                "end": end,
+                            }
+                        )
+                total_samples += result["samples"]
+                offset_seconds = total_samples / 24000.0
+    finally:
+        _end_synth()
 
     if not req.timestamps:
         filename = f"{req.voice}_{int(time.time())}.wav"
-        # Schedule temp file cleanup after response is sent
         background_tasks.add_task(os.remove, tmp.name)
         return FileResponse(
             tmp.name,
